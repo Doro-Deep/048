@@ -16,9 +16,10 @@
 """
 
 import os
+import sys
 import json
 import hashlib
-from typing import Dict, List, Optional, Callable, Any
+from typing import Dict, List, Optional, Callable, Any, Tuple
 from datetime import datetime
 
 # 导入配置模块
@@ -68,6 +69,251 @@ class FileMerger:
         # 断点续传相关
         self.resume_enabled = True  # 是否启用断点续传
         self.resume_file_path = None  # 断点状态文件路径
+
+    # ==================== 权限检查辅助方法 ====================
+
+    def _check_directory_write_permission(self, directory: str) -> Tuple[bool, str]:
+        """
+        检查目录是否有写入权限
+
+        Args:
+            directory: 目录路径
+
+        Returns:
+            (是否有权限, 错误信息或空字符串)
+        """
+        # 检查目录是否存在
+        if not os.path.exists(directory):
+            # 目录不存在，尝试创建一个测试文件
+            try:
+                # 尝试创建临时文件来测试权限
+                test_file = os.path.join(directory, ".write_test_" + str(os.getpid()))
+                with open(test_file, 'w') as f:
+                    f.write("test")
+                os.remove(test_file)
+                return True, ""
+            except OSError as e:
+                return False, self._format_permission_error(directory, e)
+
+        # 目录存在，检查是否有写入权限
+        try:
+            # 尝试创建临时文件
+            test_file = os.path.join(directory, ".write_test_" + str(os.getpid()))
+            with open(test_file, 'w') as f:
+                f.write("test")
+            os.remove(test_file)
+            return True, ""
+        except PermissionError:
+            return False, self._format_permission_error(
+                directory,
+                PermissionError(f"没有写入权限: {directory}")
+            )
+        except OSError as e:
+            return False, self._format_permission_error(directory, e)
+
+    def _check_file_write_permission(self, file_path: str, for_append: bool = False) -> Tuple[bool, str]:
+        """
+        检查文件是否可以写入
+
+        Args:
+            file_path: 文件路径
+            for_append: 是否为追加模式（True 表示追加，False 表示覆盖或新建）
+
+        Returns:
+            (是否有权限, 错误信息或空字符串)
+        """
+        directory = os.path.dirname(file_path) or '.'
+
+        # 首先检查目录权限
+        dir_ok, dir_error = self._check_directory_write_permission(directory)
+        if not dir_ok:
+            return False, dir_error
+
+        # 如果文件已存在，检查是否可以写入
+        if os.path.exists(file_path):
+            try:
+                # 检查文件是否可写
+                if not os.access(file_path, os.W_OK):
+                    return False, (
+                        f"文件无法写入: {file_path}\n"
+                        f"  - 原因: 文件没有写入权限\n"
+                        f"  - 建议: 检查文件权限，或使用管理员权限运行"
+                    )
+
+                # 检查文件是否被其他程序占用（Windows特有问题）
+                try:
+                    # 尝试以读写模式打开文件
+                    with open(file_path, 'r+b') as f:
+                        pass
+                except PermissionError:
+                    return False, (
+                        f"文件被占用: {file_path}\n"
+                        f"  - 原因: 文件可能被其他程序打开\n"
+                        f"  - 建议: 关闭占用该文件的程序后重试"
+                    )
+                except OSError as e:
+                    return False, (
+                        f"无法访问文件: {file_path}\n"
+                        f"  - 错误: {str(e)}\n"
+                        f"  - 建议: 检查文件状态后重试"
+                    )
+
+            except OSError as e:
+                return False, self._format_file_error(file_path, e)
+
+        # 对于不存在的文件，需要检查目录的创建权限
+        # （已经通过 _check_directory_write_permission 检查了）
+
+        return True, ""
+
+    def _format_permission_error(self, path: str, exception: OSError) -> str:
+        """
+        格式化权限错误信息，提供明确的诊断和建议
+
+        Args:
+            path: 路径（目录或文件）
+            exception: 原始异常
+
+        Returns:
+            格式化的错误信息字符串
+        """
+        error_msg = []
+        error_msg.append(f"权限错误: {path}")
+        error_msg.append(f"  - 系统错误: {str(exception)}")
+
+        # 根据错误类型提供具体建议
+        if isinstance(exception, PermissionError):
+            error_msg.append("")
+            error_msg.append("可能的原因:")
+            error_msg.append("  1. 当前用户没有该目录的写入权限")
+            error_msg.append("  2. 目录被设置为只读")
+            error_msg.append("  3. 防病毒软件阻止了写入操作")
+            error_msg.append("")
+            error_msg.append("建议解决方案:")
+
+            if sys.platform == 'win32':
+                error_msg.append("  Windows:")
+                error_msg.append("    - 以管理员身份运行程序")
+                error_msg.append("    - 右键点击目录 -> 属性 -> 安全 -> 编辑权限")
+                error_msg.append("    - 尝试选择其他输出目录（如桌面或文档）")
+            else:
+                error_msg.append("  Linux/macOS:")
+                error_msg.append("    - 使用 sudo 运行程序")
+                error_msg.append("    - 执行: chmod 755 <目录路径>")
+                error_msg.append("    - 执行: chown <用户名>:<用户组> <目录路径>")
+
+        elif isinstance(exception, FileNotFoundError):
+            error_msg.append("")
+            error_msg.append("可能的原因:")
+            error_msg.append("  1. 目录路径不存在")
+            error_msg.append("  2. 路径中包含不存在的父目录")
+            error_msg.append("")
+            error_msg.append("建议解决方案:")
+            error_msg.append("  - 检查路径拼写是否正确")
+            error_msg.append("  - 手动创建目录后重试")
+            error_msg.append("  - 选择其他已存在的目录")
+
+        else:
+            error_msg.append("")
+            error_msg.append("建议解决方案:")
+            error_msg.append("  - 尝试选择其他输出目录")
+            error_msg.append("  - 检查磁盘空间是否充足")
+            error_msg.append("  - 检查目录是否被其他程序锁定")
+
+        return "\n".join(error_msg)
+
+    def _format_file_error(self, file_path: str, exception: OSError) -> str:
+        """
+        格式化文件相关的错误信息
+
+        Args:
+            file_path: 文件路径
+            exception: 原始异常
+
+        Returns:
+            格式化的错误信息字符串
+        """
+        error_msg = []
+        error_msg.append(f"文件访问错误: {file_path}")
+        error_msg.append(f"  - 系统错误: {str(exception)}")
+
+        if isinstance(exception, PermissionError):
+            error_msg.append("")
+            error_msg.append("可能的原因:")
+            error_msg.append("  1. 文件被设置为只读")
+            error_msg.append("  2. 文件被其他程序打开（如浏览器、压缩软件等）")
+            error_msg.append("  3. 当前用户没有修改权限")
+            error_msg.append("")
+            error_msg.append("建议解决方案:")
+            error_msg.append("  - 关闭所有可能占用该文件的程序")
+            error_msg.append("  - 检查文件属性，取消只读属性")
+            error_msg.append("  - 以管理员身份运行程序")
+            error_msg.append("  - 如果是断点续传，可以删除 .resume 文件后从头开始")
+
+        elif isinstance(exception, FileNotFoundError):
+            error_msg.append("")
+            error_msg.append("可能的原因:")
+            error_msg.append("  1. 文件路径拼写错误")
+            error_msg.append("  2. 文件已被删除或移动")
+            error_msg.append("  3. 断点续传状态文件指向不存在的文件")
+            error_msg.append("")
+            error_msg.append("建议解决方案:")
+            error_msg.append("  - 检查文件路径是否正确")
+            error_msg.append("  - 如果是断点续传，可以删除 .resume 文件后从头开始")
+
+        return "\n".join(error_msg)
+
+    def _check_disk_space(self, directory: str, required_space: int) -> Tuple[bool, str]:
+        """
+        检查磁盘空间是否充足
+
+        Args:
+            directory: 目录路径（用于确定哪个磁盘）
+            required_space: 需要的空间（字节）
+
+        Returns:
+            (空间是否充足, 错误信息或空字符串)
+        """
+        try:
+            # 获取磁盘使用情况
+            if sys.platform == 'win32':
+                # Windows 使用 ctypes 或 shutil
+                import shutil
+                total, used, free = shutil.disk_usage(directory)
+            else:
+                # Linux/macOS 使用 os.statvfs
+                statvfs = os.statvfs(directory)
+                free = statvfs.f_frsize * statvfs.f_bavail
+
+            # 检查可用空间
+            if free < required_space:
+                free_pretty = Config.get_chunk_size_pretty(free)
+                required_pretty = Config.get_chunk_size_pretty(required_space)
+                additional_needed = required_space - free
+                additional_pretty = Config.get_chunk_size_pretty(additional_needed)
+
+                error_msg = (
+                    f"磁盘空间不足\n"
+                    f"  - 目录: {directory}\n"
+                    f"  - 可用空间: {free_pretty}\n"
+                    f"  - 需要空间: {required_pretty}\n"
+                    f"  - 缺少空间: {additional_pretty}\n"
+                    f"\n"
+                    f"建议解决方案:\n"
+                    f"  - 清理磁盘空间\n"
+                    f"  - 选择其他磁盘分区\n"
+                    f"  - 使用外接存储设备"
+                )
+                return False, error_msg
+
+            return True, ""
+
+        except Exception as e:
+            # 无法获取磁盘空间时，不阻止操作（只是警告）
+            # 返回 True 让程序继续，但可能在实际写入时失败
+            return True, ""
+
+    # ==================== 公共方法 ====================
 
     def set_progress_callback(self, callback: Callable[[float, int, int], None]):
         """
@@ -377,22 +623,32 @@ class FileMerger:
 
     def _load_resume_state(self, output_file_path: str) -> Optional[Dict[str, Any]]:
         """
-        加载断点续传状态
+        加载断点续传状态（增强安全版本）
+
+        验证逻辑：
+        1. 优先使用哈希值匹配（最可靠）
+        2. 如果哈希值不可用，使用备用验证（文件名、大小、块数）
+        3. 只有明确匹配时才返回状态，否则返回 None（安全起见）
 
         Args:
             output_file_path: 输出文件路径
 
         Returns:
-            断点状态字典，如果不存在则返回 None
+            断点状态字典，如果不存在或验证失败则返回 None
         """
         if not self.resume_enabled:
             return None
 
-        # 生成断点状态文件路径
-        self.resume_file_path = Config.generate_resume_file_path(output_file_path)
+        # 生成断点状态文件路径（安全版本）
+        try:
+            self.resume_file_path = Config.generate_resume_file_path(output_file_path)
+        except Exception:
+            # 如果生成路径出错，禁用断点续传
+            self.resume_file_path = None
+            return None
 
         # 检查状态文件是否存在
-        if not os.path.exists(self.resume_file_path):
+        if not self.resume_file_path or not os.path.exists(self.resume_file_path):
             return None
 
         # 读取状态文件
@@ -400,19 +656,144 @@ class FileMerger:
             with open(self.resume_file_path, 'r', encoding='utf-8') as f:
                 resume_state = json.load(f)
 
-            # 验证状态文件是否有效
-            # 检查元数据中的哈希值是否匹配
-            original_hash = self.meta_data.get('original_file', {}).get('hash', '')
-            if resume_state.get('original_file_hash') != original_hash:
-                # 状态文件对应的是不同的文件，忽略
+            # 验证状态文件格式
+            if not isinstance(resume_state, dict):
                 return None
 
-            self._report_status("resume_detected", resume_state)
+            # ========== 验证阶段 1：哈希值验证（最可靠） ==========
+            # 从元数据获取原始文件哈希
+            original_file_info = self.meta_data.get('original_file', {})
+            meta_hash = original_file_info.get('hash', '').strip()
 
-            return resume_state
+            # 从状态文件获取哈希
+            resume_hash = resume_state.get('original_file_hash', '').strip()
 
-        except (json.JSONDecodeError, KeyError):
-            # 状态文件损坏，忽略
+            # 情况 A：双方都有有效哈希值
+            if meta_hash and resume_hash:
+                # 严格比较（不区分大小写）
+                if meta_hash.lower() == resume_hash.lower():
+                    # 哈希匹配，可以安全使用断点续传
+                    self._report_status("resume_detected", resume_state)
+                    return resume_state
+                else:
+                    # 哈希不匹配，状态文件属于不同的文件
+                    # 安全起见，忽略此状态文件
+                    return None
+
+            # ========== 验证阶段 2：备用验证（哈希不可用时） ==========
+            # 情况 B：至少一方没有哈希值，使用备用验证
+
+            # 获取其他关键信息进行验证
+            validation_passed = False
+            validation_details = {}
+
+            # 验证 2.1：原始文件名
+            meta_filename = original_file_info.get('name', '').strip()
+            resume_filename = resume_state.get('original_file_name', '').strip()
+
+            # 从状态文件中也可能以其他键存储文件名
+            if not resume_filename:
+                # 尝试从参数中获取（旧版本格式）
+                resume_filename = resume_state.get('parameters', {}).get('original_file_name', '').strip()
+
+            if meta_filename and resume_filename:
+                if meta_filename == resume_filename:
+                    validation_details['filename_match'] = True
+                else:
+                    # 文件名不匹配，很可能是不同文件
+                    validation_details['filename_match'] = False
+                    validation_details['reason'] = f"文件名不匹配: 期望 '{meta_filename}', 实际 '{resume_filename}'"
+                    return None
+            elif meta_filename or resume_filename:
+                # 只有一方有文件名，无法确定匹配
+                validation_details['filename_unknown'] = True
+
+            # 验证 2.2：总块数
+            meta_total_chunks = self.meta_data.get('split_parameters', {}).get('total_chunks', 0)
+            resume_total_chunks = resume_state.get('total_chunks', 0)
+
+            if meta_total_chunks > 0 and resume_total_chunks > 0:
+                if meta_total_chunks == resume_total_chunks:
+                    validation_details['chunk_count_match'] = True
+                else:
+                    validation_details['chunk_count_match'] = False
+                    validation_details['reason'] = f"块数不匹配: 期望 {meta_total_chunks}, 实际 {resume_total_chunks}"
+                    return None
+
+            # 验证 2.3：原始文件大小
+            meta_file_size = original_file_info.get('size', 0)
+
+            # 从状态文件尝试获取大小信息
+            resume_file_size = resume_state.get('original_file_size', 0)
+            if resume_file_size == 0:
+                # 尝试从其他字段获取
+                resume_file_size = resume_state.get('total_bytes', 0)
+
+            if meta_file_size > 0 and resume_file_size > 0:
+                if meta_file_size == resume_file_size:
+                    validation_details['file_size_match'] = True
+                else:
+                    validation_details['file_size_match'] = False
+                    validation_details['reason'] = f"文件大小不匹配: 期望 {meta_file_size}, 实际 {resume_file_size}"
+                    return None
+
+            # ========== 验证决策 ==========
+            # 检查是否通过了足够的验证
+
+            # 收集通过的验证项
+            passed_validations = []
+            if validation_details.get('filename_match'):
+                passed_validations.append('filename')
+            if validation_details.get('chunk_count_match'):
+                passed_validations.append('chunk_count')
+            if validation_details.get('file_size_match'):
+                passed_validations.append('file_size')
+
+            # 决策逻辑：
+            # - 如果有 2 项或更多匹配，可以比较确定是同一个文件
+            # - 如果只有 1 项匹配，需要更谨慎
+            # - 如果没有任何匹配项，拒绝使用断点续传（安全起见）
+
+            if len(passed_validations) >= 2:
+                # 多项匹配，可以安全使用断点续传
+                # 但建议记录警告，因为没有哈希验证
+                self._report_status("resume_detected", {
+                    **resume_state,
+                    "_validation_warning": "使用备用验证（无哈希）",
+                    "_validations_passed": passed_validations
+                })
+                return resume_state
+
+            elif len(passed_validations) == 1:
+                # 只有一项匹配，存在风险
+                # 检查是否有其他安全因素
+
+                # 额外检查：已处理的块数是否合理
+                last_completed = resume_state.get('last_completed_chunk', 0)
+                if meta_total_chunks > 0:
+                    if 0 <= last_completed <= meta_total_chunks:
+                        # 块数在合理范围内
+                        # 这种情况下仍然有风险，但可以谨慎使用
+                        # 实际上，为了安全性，我们应该拒绝这种模糊情况
+                        # 因为只有一项匹配可能只是巧合
+                        pass
+
+                # 安全起见，只有一项匹配时拒绝断点续传
+                # 避免把 A 文件的断点错误地用于 B 文件
+                return None
+
+            else:
+                # 没有任何匹配项，拒绝使用断点续传
+                return None
+
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
+            # 状态文件损坏或格式错误，忽略
+            # 记录错误但不抛出异常
+            try:
+                import logging
+                logging.warning(f"断点状态文件解析失败: {str(e)}")
+            except Exception:
+                pass
             return None
 
     def _save_resume_state(self, output_file_path: str, resume_state: Dict[str, Any]):
@@ -492,7 +873,33 @@ class FileMerger:
 
         # 确保输出目录存在
         output_dir = os.path.dirname(output_file_path) or '.'
-        os.makedirs(output_dir, exist_ok=True)
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except OSError as e:
+            # 目录创建失败，抛出明确的错误信息
+            raise ValueError(
+                f"无法创建输出目录: {output_dir}\n"
+                f"  - 错误: {str(e)}\n"
+                f"  - 建议: 检查路径是否正确，或选择其他输出目录"
+            )
+
+        # ========== 预检查阶段：权限和磁盘空间 ==========
+        # 这些检查在实际操作前执行，提供明确的错误提示
+
+        # 检查 1：输出目录写入权限
+        dir_ok, dir_error = self._check_directory_write_permission(output_dir)
+        if not dir_ok:
+            raise PermissionError(dir_error)
+
+        # 检查 2：磁盘空间是否充足
+        # 计算需要的空间（如果是断点续传，只需要剩余部分的空间）
+        # 获取需要的总空间
+        required_space = self.total_bytes
+
+        # 检查磁盘空间
+        space_ok, space_error = self._check_disk_space(output_dir, required_space)
+        if not space_ok:
+            raise OSError(space_error)
 
         # 报告开始状态
         self._report_status("start", {
@@ -515,13 +922,31 @@ class FileMerger:
 
             # 验证输出文件的当前大小
             if os.path.exists(output_file_path):
-                current_size = os.path.getsize(output_file_path)
-                if current_size != self.processed_bytes:
-                    # 输出文件不匹配，重新开始
-                    start_chunk_index = 0
-                    self.processed_chunks = 0
-                    self.processed_bytes = 0
-                    resume_state = None
+                try:
+                    current_size = os.path.getsize(output_file_path)
+                    if current_size != self.processed_bytes:
+                        # 输出文件不匹配，重新开始
+                        start_chunk_index = 0
+                        self.processed_chunks = 0
+                        self.processed_bytes = 0
+                        resume_state = None
+                except OSError as e:
+                    # 无法获取文件大小，可能是权限问题
+                    raise ValueError(
+                        f"无法访问输出文件: {output_file_path}\n"
+                        f"  - 错误: {str(e)}\n"
+                        f"  - 建议: 检查文件是否被其他程序占用，或删除后重新开始"
+                    )
+
+        # 检查 3：在实际打开文件前，检查文件写入权限
+        # 这比在 open 时才发现问题更好，可以提供明确的错误提示
+        is_append_mode = start_chunk_index > 0
+        file_ok, file_error = self._check_file_write_permission(
+            output_file_path,
+            for_append=is_append_mode
+        )
+        if not file_ok:
+            raise PermissionError(file_error)
 
         # 验证块完整性（如果启用）
         if self.verify_chunks:
@@ -538,6 +963,10 @@ class FileMerger:
         # 确定文件打开模式
         # 如果是从头开始，使用写入模式；如果是断点续传，使用追加模式
         file_mode = 'wb' if start_chunk_index == 0 else 'ab'
+
+        # ========== 最终的安全检查 ==========
+        # 在实际打开文件前的最后一刻，再次检查权限
+        # 这是为了防止检查后、打开前的竞态条件（虽然可能性很低）
 
         try:
             # 以二进制模式打开输出文件

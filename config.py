@@ -8,18 +8,134 @@
     - 管理文件分割合并的默认参数
     - 配置日志记录选项
     - 定义支持的哈希算法
+    - 提供安全的配置访问和容错机制
 
 作者：FileTools Team
-版本：1.0.0
+版本：1.1.0
 日期：2024
 """
 
 import os
 import json
+from typing import Any, Optional
 
 
 class Config:
-    """配置管理类，负责管理所有全局配置参数"""
+    """配置管理类，负责管理所有全局配置参数
+
+    安全设计：
+    - 所有常量都有默认值备份
+    - 提供安全的访问方法，避免 KeyError
+    - 支持运行时动态配置
+    """
+
+    # ==================== 配置访问安全层 ====================
+
+    # 内部常量存储（用于安全访问和默认值回退）
+    _INTERNAL_DEFAULTS = {
+        "DEFAULT_CHUNK_SIZE": 100 * 1024 * 1024,  # 100MB
+        "MIN_CHUNK_SIZE": 1024,  # 1KB
+        "MAX_CHUNK_SIZE": 10 * 1024 * 1024 * 1024,  # 10GB
+        "CHUNK_FILE_PATTERN": "{original_name}.part{index:03d}",
+        "META_FILE_SUFFIX": ".splitinfo",
+        "RESUME_FILE_SUFFIX": ".resume",
+        "DEFAULT_HASH_ALGORITHM": "md5",
+        "READ_BUFFER_SIZE": 64 * 1024,  # 64KB
+        "WRITE_BUFFER_SIZE": 64 * 1024,  # 64KB
+        "DEFAULT_LOG_LEVEL": "INFO",
+        "LOG_FILE_NAME": "file_tools.log",
+        "LOG_FORMAT": "%(asctime)s - %(levelname)s - %(module)s - %(message)s",
+        "LOG_DATE_FORMAT": "%Y-%m-%d %H:%M:%S",
+        "LOG_MAX_FILE_SIZE": 10 * 1024 * 1024,  # 10MB
+        "LOG_BACKUP_COUNT": 5,
+        "DEFAULT_MAX_CONCURRENT_TASKS": 3,
+        "TASK_CHECK_INTERVAL": 1.0,
+        "HISTORY_FILE_NAME": "task_history.json",
+        "MAX_HISTORY_COUNT": 100,
+        "HISTORY_EXPIRE_DAYS": 30,
+        "DATA_DIR_NAME": ".filetools"
+    }
+
+    @classmethod
+    def _safe_get(cls, name: str, default: Any = None) -> Any:
+        """
+        安全获取配置值
+
+        如果类属性不存在，返回默认值；
+        如果类属性为 None 或无效值，返回内部默认值。
+
+        Args:
+            name: 配置项名称
+            default: 外部提供的默认值（优先级最低）
+
+        Returns:
+            配置值
+        """
+        # 首先尝试获取类属性
+        try:
+            value = getattr(cls, name)
+            # 检查值是否有效（不是 None）
+            if value is not None:
+                # 对于字符串，检查是否为空
+                if isinstance(value, str) and value == "":
+                    pass  # 空字符串无效，使用默认值
+                else:
+                    return value
+        except (AttributeError, TypeError):
+            pass  # 属性不存在或访问出错
+
+        # 尝试使用内部默认值
+        internal_default = cls._INTERNAL_DEFAULTS.get(name)
+        if internal_default is not None:
+            return internal_default
+
+        # 最后使用外部提供的默认值
+        return default
+
+    @classmethod
+    def safe_get_chunk_size(cls) -> int:
+        """安全获取默认块大小"""
+        return cls._safe_get("DEFAULT_CHUNK_SIZE", 100 * 1024 * 1024)
+
+    @classmethod
+    def safe_get_min_chunk_size(cls) -> int:
+        """安全获取最小块大小"""
+        return cls._safe_get("MIN_CHUNK_SIZE", 1024)
+
+    @classmethod
+    def safe_get_max_chunk_size(cls) -> int:
+        """安全获取最大块大小"""
+        return cls._safe_get("MAX_CHUNK_SIZE", 10 * 1024 * 1024 * 1024)
+
+    @classmethod
+    def safe_get_read_buffer(cls) -> int:
+        """安全获取读取缓冲区大小"""
+        return cls._safe_get("READ_BUFFER_SIZE", 64 * 1024)
+
+    @classmethod
+    def safe_get_write_buffer(cls) -> int:
+        """安全获取写入缓冲区大小"""
+        return cls._safe_get("WRITE_BUFFER_SIZE", 64 * 1024)
+
+    @classmethod
+    def safe_get_default_hash(cls) -> str:
+        """安全获取默认哈希算法"""
+        return cls._safe_get("DEFAULT_HASH_ALGORITHM", "md5")
+
+    @classmethod
+    def safe_get_meta_suffix(cls) -> str:
+        """安全获取元数据文件后缀"""
+        return cls._safe_get("META_FILE_SUFFIX", ".splitinfo")
+
+    @classmethod
+    def safe_get_resume_suffix(cls) -> str:
+        """安全获取断点文件后缀"""
+        return cls._safe_get("RESUME_FILE_SUFFIX", ".resume")
+
+    @classmethod
+    def safe_get_chunk_pattern(cls) -> str:
+        """安全获取块文件命名模式"""
+        return cls._safe_get("CHUNK_FILE_PATTERN", "{original_name}.part{index:03d}")
 
     # ==================== 默认配置 ====================
     # 默认分割块大小 (单位: 字节)
@@ -286,7 +402,7 @@ class Config:
     @classmethod
     def get_log_file_path(cls, base_path: str = None) -> str:
         """
-        获取日志文件的完整路径
+        获取日志文件的完整路径（安全版本）
 
         Args:
             base_path: 基础路径
@@ -294,13 +410,19 @@ class Config:
         Returns:
             日志文件的完整路径
         """
-        data_dir = cls.get_data_dir(base_path)
-        return os.path.join(data_dir, cls.LOG_FILE_NAME)
+        try:
+            data_dir = cls.get_data_dir(base_path)
+            log_file_name = cls._safe_get("LOG_FILE_NAME", "file_tools.log")
+            return os.path.join(data_dir, log_file_name)
+        except Exception:
+            # 如果出错，返回默认路径
+            base = base_path or os.getcwd()
+            return os.path.join(base, "file_tools.log")
 
     @classmethod
     def get_history_file_path(cls, base_path: str = None) -> str:
         """
-        获取历史记录文件的完整路径
+        获取历史记录文件的完整路径（安全版本）
 
         Args:
             base_path: 基础路径
@@ -308,13 +430,19 @@ class Config:
         Returns:
             历史记录文件的完整路径
         """
-        data_dir = cls.get_data_dir(base_path)
-        return os.path.join(data_dir, cls.HISTORY_FILE_NAME)
+        try:
+            data_dir = cls.get_data_dir(base_path)
+            history_file_name = cls._safe_get("HISTORY_FILE_NAME", "task_history.json")
+            return os.path.join(data_dir, history_file_name)
+        except Exception:
+            # 如果出错，返回默认路径
+            base = base_path or os.getcwd()
+            return os.path.join(base, "task_history.json")
 
     @classmethod
     def generate_meta_file_path(cls, original_file_path: str) -> str:
         """
-        生成分割元数据文件的路径
+        生成分割元数据文件的路径（安全版本）
 
         Args:
             original_file_path: 原始文件路径
@@ -322,12 +450,20 @@ class Config:
         Returns:
             元数据文件的完整路径
         """
-        return original_file_path + cls.META_FILE_SUFFIX
+        if not original_file_path:
+            return ""
+
+        try:
+            suffix = cls._safe_get("META_FILE_SUFFIX", ".splitinfo")
+            return original_file_path + suffix
+        except Exception:
+            # 回退到硬编码的默认后缀
+            return original_file_path + ".splitinfo"
 
     @classmethod
     def generate_resume_file_path(cls, output_file_path: str) -> str:
         """
-        生成断点续传状态文件的路径
+        生成断点续传状态文件的路径（安全版本）
 
         Args:
             output_file_path: 输出文件路径
@@ -335,4 +471,12 @@ class Config:
         Returns:
             断点续传状态文件的完整路径
         """
-        return output_file_path + cls.RESUME_FILE_SUFFIX
+        if not output_file_path:
+            return ""
+
+        try:
+            suffix = cls._safe_get("RESUME_FILE_SUFFIX", ".resume")
+            return output_file_path + suffix
+        except Exception:
+            # 回退到硬编码的默认后缀
+            return output_file_path + ".resume"
